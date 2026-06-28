@@ -11,6 +11,7 @@ from .exceptions import (
     FieldroutesAPIError,
     FieldroutesAuthError,
     FieldroutesConnectionError,
+    FieldroutesError,
     FieldroutesNotFoundError,
     FieldroutesRateLimitError,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "FieldroutesAuthError",
     "FieldroutesClient",
     "FieldroutesConnectionError",
+    "FieldroutesError",
     "FieldroutesNotFoundError",
     "FieldroutesRateLimitError",
     "main",

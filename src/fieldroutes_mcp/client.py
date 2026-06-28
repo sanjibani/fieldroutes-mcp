@@ -1,17 +1,22 @@
-"""Async HTTP client for Fieldroutes.
+"""Async client for the FieldRoutes API.
 
-Built on industry-leading patterns (encode/httpx, stripe-python, authlib,
-boto3):
+The FieldRoutes API is unusual: every endpoint is a POST to
+``{base_url}/{entity}/{action}`` with a JSON body that includes both
+``authenticationKey`` and ``authenticationToken`` as request fields (not HTTP
+headers). Responses are always JSON of the shape::
 
-- **Shared ``httpx.AsyncClient``** with connection pooling and transport-level
-  retries for transient network failures.
-- **Typed exception hierarchy** with structured fields (``error_code``,
-  ``request_id``, ``retry_after``). See ``exceptions.py``.
-- **Application-level retry** with exponential backoff + full jitter on 429
-  and 5xx responses, honoring the ``Retry-After`` header.
+    {
+        "success": true|false,
+        "result": <id or scalar>,         # for create/get/single-result
+        "errorMessage": "...",            # when success=false
+        "propertyNameData": "...",        # for search returns a list of IDs
+        "<listProperty>": [...]           # when includeData=1, resolved objects
+    }
 
-Fill in the auth section below based on your SaaS — OAuth 2 client_credentials,
-authorization-code, API key, two-key (developer + customer), etc.
+Reference: https://fieldroutes.dev/examples (apiModule.call / apiModule.search).
+
+Built on the same shared-httpx-pool + typed-exception + dispatch-table patterns
+as every other MCP in this monorepo.
 """
 from __future__ import annotations
 
@@ -21,7 +26,6 @@ import os
 import random
 import time
 from typing import Any
-from urllib.parse import urlencode
 
 import httpx
 import structlog
@@ -36,22 +40,20 @@ from .exceptions import (
     FieldroutesRateLimitError,
 )
 
-
 log = structlog.get_logger(__name__)
 
 
-# --- Configuration constants -----------------------------------------------
+# --- Configuration ---------------------------------------------------------
 
-DEFAULT_BASE_URL = "https://api.example.com"
+# FieldRoutes serves a multi-tenant base per-office, so the default points at
+# the public demo environment; production tenants override via env var.
+DEFAULT_BASE_URL = "https://api.pestroutes.com/api"
 DEFAULT_TIMEOUT = 30.0
-API_PATH_PREFIX = "/api/v1"
 
-# Connection pool sizing — httpx best practice
 DEFAULT_MAX_CONNECTIONS = 100
 DEFAULT_MAX_KEEPALIVE_CONNECTIONS = 20
 DEFAULT_KEEPALIVE_EXPIRY = 30.0
 
-# Application-level retry (orthogonal to transport-level retries)
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BASE_RETRY_DELAY = 0.5
 DEFAULT_MAX_RETRY_DELAY = 30.0
@@ -59,21 +61,13 @@ DEFAULT_MAX_RETRY_DELAY = 30.0
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
-# --- HTTP status → exception dispatch ---------------------------------------
-#
-# Single source of truth for "given an HTTP status code, which typed exception
-# do we raise?". Each entry is (matcher, ExceptionClass, message_builder).
-# Adding a new status code = one row, no new if/elif branches.
-#
-# Customize per SaaS: replace `_msg_auth_403` body, etc. Add or remove rows
-# to match the upstream API's failure surface.
+# --- Dispatch table --------------------------------------------------------
 
 
-from collections.abc import Callable  # noqa: E402  (placed here for top-down readability)
+from collections.abc import Callable  # noqa: E402  (placement for top-down reading)
 
 
 def _extract_request_id(response: httpx.Response) -> str | None:
-    """Pull the upstream request id from common header locations."""
     rid = (
         response.headers.get("x-request-id")
         or response.headers.get("x-amzn-requestid")
@@ -83,7 +77,6 @@ def _extract_request_id(response: httpx.Response) -> str | None:
 
 
 def _safe_json_or_text(response: httpx.Response) -> Any:
-    """Parse response body as JSON; fall back to plain text on parse failure."""
     try:
         return response.json()
     except ValueError:
@@ -91,7 +84,6 @@ def _safe_json_or_text(response: httpx.Response) -> Any:
 
 
 def _parse_retry_after(response: httpx.Response) -> float | None:
-    """Parse the ``Retry-After`` header (RFC 7231 §7.1.3) as a float seconds value."""
     with contextlib.suppress(ValueError, TypeError):
         ra_header = response.headers.get("retry-after")
         if ra_header:
@@ -100,22 +92,22 @@ def _parse_retry_after(response: httpx.Response) -> float | None:
 
 
 def _msg_not_found(r: httpx.Response) -> str:
-    return f"Fieldroutes resource not found: {r.url}"
+    return f"FieldRoutes resource not found: {r.url}"
 
 
 def _msg_auth(r: httpx.Response) -> str:
     return (
-        f"Fieldroutes rejected the request (HTTP {r.status_code}). "
-        "Check your credentials and scopes."
+        f"FieldRoutes rejected the request (HTTP {r.status_code}). "
+        "Verify FIELDROUTES_MCP_AUTHENTICATION_KEY and FIELDROUTES_MCP_AUTHENTICATION_TOKEN."
     )
 
 
 def _msg_rate_limit(_: httpx.Response) -> str:
-    return "Fieldroutes rate limit hit (HTTP 429). Slow down."
+    return "FieldRoutes rate limit hit (HTTP 429). Slow down."
 
 
 def _msg_server_error(r: httpx.Response) -> str:
-    return f"Fieldroutes server error (HTTP {r.status_code})"
+    return f"FieldRoutes server error (HTTP {r.status_code})"
 
 
 _STATUS_DISPATCH: list[
@@ -132,47 +124,56 @@ _STATUS_DISPATCH: list[
 ]
 
 
-# --- Internal helpers ------------------------------------------------------
+# --- Retry helpers ---------------------------------------------------------
 
 
 def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
-    """Exponential backoff with full jitter, clamped to [0.5, 30] seconds."""
     if retry_after is not None:
         return min(float(retry_after), DEFAULT_MAX_RETRY_DELAY)
     delay = min(DEFAULT_BASE_RETRY_DELAY * (2 ** attempt), DEFAULT_MAX_RETRY_DELAY)
-    return float(delay * random.uniform(0.5, 1.0))  # full jitter
+    return float(delay * random.uniform(0.5, 1.0))
+
+
+# --- Client ----------------------------------------------------------------
 
 
 class FieldroutesClient:
-    """Async client for Fieldroutes's REST API.
+    """Async client for the FieldRoutes pest-control / lawn-care API.
 
-    Replace the ``__init__`` parameters with whatever auth scheme your SaaS
-    uses (OAuth 2 client_credentials, OAuth 2 authorization-code, API key,
-    two-key developer+customer, bearer token, etc.).
+    Authentication uses two parallel fields (``authenticationKey`` and
+    ``authenticationToken``) sent on every request body. Generate a pair at
+    https://app.fieldroutes.com (Settings -> API).
     """
 
     def __init__(
         self,
-        api_key: str | None = None,
+        authentication_key: str | None = None,
+        authentication_token: str | None = None,
         *,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
     ) -> None:
-        api_key = api_key or os.environ.get("FIELDROUTES_MCP_API_KEY")
+        authentication_key = authentication_key or os.environ.get(
+            "FIELDROUTES_MCP_AUTHENTICATION_KEY"
+        )
+        authentication_token = authentication_token or os.environ.get(
+            "FIELDROUTES_MCP_AUTHENTICATION_TOKEN"
+        )
 
-        if not api_key:
+        if not authentication_key or not authentication_token:
             raise FieldroutesAuthError(
-                "Fieldroutes credentials missing. Set FIELDROUTES_MCP_API_KEY."
+                "FieldRoutes credentials missing. Set both "
+                "FIELDROUTES_MCP_AUTHENTICATION_KEY and "
+                "FIELDROUTES_MCP_AUTHENTICATION_TOKEN."
             )
 
-        assert api_key is not None
-        self._api_key: str = api_key
+        self._auth_key: str = authentication_key
+        self._auth_token: str = authentication_token
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._max_retries = max_retries
 
-        # Build shared httpx.AsyncClient with pooling + transport retries.
         transport = httpx.AsyncHTTPTransport(retries=3)
         limits = httpx.Limits(
             max_connections=DEFAULT_MAX_CONNECTIONS,
@@ -180,11 +181,7 @@ class FieldroutesClient:
             keepalive_expiry=DEFAULT_KEEPALIVE_EXPIRY,
         )
         timeout_obj = httpx.Timeout(
-            timeout,
-            connect=10.0,
-            read=timeout,
-            write=10.0,
-            pool=5.0,
+            timeout, connect=10.0, read=timeout, write=10.0, pool=5.0
         )
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
@@ -194,11 +191,12 @@ class FieldroutesClient:
             headers={
                 "User-Agent": f"fieldroutes_mcp/{__version__}",
                 "Accept": "application/json",
+                "Content-Type": "application/json",
             },
             follow_redirects=False,
         )
 
-    # --- Context manager ------------------------------------------------------
+    # --- context manager --------------------------------------------------
 
     async def __aenter__(self) -> FieldroutesClient:
         return self
@@ -207,107 +205,81 @@ class FieldroutesClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Flush keepalive connections and release the httpx client."""
         await self._client.aclose()
 
-    # --- Request execution ----------------------------------------------------
+    # --- core request -----------------------------------------------------
 
-    def _build_url(
+    async def call(
         self,
-        path: str,
-        params: dict[str, Any] | None,
-    ) -> str:
-        """Compose full URL with regular params."""
-        if not params:
-            return f"{API_PATH_PREFIX}{path}"
-        # Drop None values; urlencode handles the rest.
-        clean = {k: str(v) for k, v in params.items() if v is not None}
-        query = urlencode(clean, doseq=True)
-        return f"{API_PATH_PREFIX}{path}?{query}" if query else f"{API_PATH_PREFIX}{path}"
-
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
+        entity: str,
+        action: str,
         params: dict[str, Any] | None = None,
-        json: Any = None,
     ) -> Any:
-        """Issue an authenticated request with retry on transient errors."""
-        url_path = self._build_url(path, params)
-        full_url = f"{self._base_url}{url_path}"
+        """Invoke ``POST /{entity}/{action}`` with auth fields injected.
+
+        Returns the parsed JSON body. Raises a typed exception when the
+        upstream returns ``success=false`` (HTTP is still 200 in this case;
+        FieldRoutes uses the JSON envelope, not HTTP status, to signal errors).
+        """
+        body = dict(params or {})
+        body["authenticationKey"] = self._auth_key
+        body["authenticationToken"] = self._auth_token
 
         last_exc: FieldroutesError | None = None
         for attempt in range(self._max_retries + 1):
-            headers = {"Authorization": f"Bearer {self._api_key}"}
-            if json is not None:
-                headers["Content-Type"] = "application/json"
-
-            log.info("request.start", method=method, path=url_path, attempt=attempt)
+            url_path = f"/{entity}/{action}"
             t0 = time.monotonic()
             try:
-                response = await self._client.request(
-                    method, full_url, json=json, headers=headers
-                )
+                response = await self._client.post(url_path, json=body)
             except httpx.HTTPError as exc:
-                duration_ms = (time.monotonic() - t0) * 1000
-                log.warning(
-                    "request.connection_error",
-                    method=method,
-                    path=url_path,
-                    error=str(exc),
-                    duration_ms=round(duration_ms, 1),
-                )
                 if attempt < self._max_retries:
                     await asyncio.sleep(_retry_delay(attempt))
                     continue
                 raise FieldroutesConnectionError(
-                    f"Network failure calling Fieldroutes {method} {url_path}: {exc}",
+                    f"Network failure calling FieldRoutes {entity}/{action}: {exc}"
                 ) from exc
 
             duration_ms = (time.monotonic() - t0) * 1000
             log.info(
-                "request.end",
-                method=method,
-                path=url_path,
+                "fr.request",
+                entity=entity,
+                action=action,
                 status=response.status_code,
                 duration_ms=round(duration_ms, 1),
             )
 
+            # Transport-level retry on retryable HTTP codes.
             if response.status_code in RETRYABLE_STATUS_CODES and attempt < self._max_retries:
                 delay = _retry_delay(attempt, _parse_retry_after(response))
-                log.warning(
-                    "request.retry",
-                    method=method,
-                    path=url_path,
-                    status=response.status_code,
-                    attempt=attempt,
-                    delay=round(delay, 2),
-                )
                 await asyncio.sleep(delay)
                 continue
 
+            # 2xx: parse JSON envelope and validate.
             if 200 <= response.status_code < 300:
-                text = response.text
-                if not text:
-                    return None
                 try:
-                    return response.json()
+                    payload = response.json()
                 except ValueError:
-                    return text
+                    raise FieldroutesAPIError(
+                        f"FieldRoutes returned non-JSON 2xx for {entity}/{action}",
+                        http_status=response.status_code,
+                        request_id=_extract_request_id(response),
+                        body=response.text,
+                    ) from None
+                return self._validate_envelope(
+                    payload, entity, action, _extract_request_id(response)
+                )
 
+            # Non-2xx: dispatch via table.
             try:
                 self._raise_for_status(response)
             except FieldroutesRateLimitError as exc:
                 last_exc = exc
                 if attempt < self._max_retries:
                     delay = _retry_delay(attempt, exc.retry_after)
-                    log.warning("request.retry_after_429", delay=round(delay, 2))
                     await asyncio.sleep(delay)
                     continue
                 raise
-            except (FieldroutesAPIError, FieldroutesAuthError,
-                    FieldroutesNotFoundError):
+            except (FieldroutesAPIError, FieldroutesAuthError, FieldroutesNotFoundError):
                 raise
             except FieldroutesError as exc:
                 last_exc = exc
@@ -319,12 +291,33 @@ class FieldroutesClient:
         assert last_exc is not None
         raise last_exc
 
-    def _raise_for_status(self, response: httpx.Response) -> None:
-        """Map a non-2xx response to the most specific typed exception.
+    # --- envelope validation ---------------------------------------------
 
-        Uses the ``_STATUS_DISPATCH`` table (defined at module level). Adding
-        a new status code = one row, no new branches.
+    @staticmethod
+    def _validate_envelope(
+        payload: Any,
+        entity: str,
+        action: str,
+        request_id: str | None,
+    ) -> Any:
+        """FieldRoutes wraps every response in ``{success, result, errorMessage}``.
+
+        Even on HTTP 200 the upstream may set ``success=false`` — translate
+        that into a typed exception so callers don't have to.
         """
+        if not isinstance(payload, dict):
+            return payload
+        if payload.get("success") is False:
+            msg = payload.get("errorMessage") or "unknown FieldRoutes error"
+            raise FieldroutesAPIError(
+                f"FieldRoutes {entity}/{action} failed: {msg}",
+                http_status=200,
+                request_id=request_id,
+                body=payload,
+            )
+        return payload
+
+    def _raise_for_status(self, response: httpx.Response) -> None:
         request_id = _extract_request_id(response)
         body = _safe_json_or_text(response)
         retry_after = _parse_retry_after(response)
@@ -346,22 +339,11 @@ class FieldroutesClient:
                     body=body,
                 )
 
-        # Fallback for any 3xx or other non-2xx we haven't classified.
         raise FieldroutesAPIError(
-            f"Fieldroutes returned HTTP {response.status_code}",
+            f"FieldRoutes returned HTTP {response.status_code}",
             http_status=response.status_code,
             request_id=request_id,
             body=body,
         )
 
-    # ----- Resource methods ---------------------------------------------------
-    #
-    # Add one method per API endpoint, grouped by resource. Pattern:
-    #   async def find_<resources>(self, ...) -> Any
-    #   async def get_<resource>(self, id: int) -> Any
-    #   async def create_<resource>(self, ...) -> Any
-    #   async def update_<resource>(self, id: int, ...) -> Any
-    #
-    # For list endpoints that may have many pages, add an iter_<resources>()
-    # async generator that auto-paginates — see practicepanther_mcp.client for
-    # the canonical _iter_pages helper pattern.
+    # --- resource methods (added below by domain-specific code) -----------

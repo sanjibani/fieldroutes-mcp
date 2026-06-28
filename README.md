@@ -1,36 +1,54 @@
-# FieldRoutes MCP
+# fieldroutes_mcp
 
-**MCP server for FieldRoutes MCP** — talk to your data from Claude, Cursor, or any MCP client.
+**MCP server for the FieldRoutes pest-control / lawn-care operations platform** — talk to your data from Claude, Cursor, or any MCP client.
+
+FieldRoutes (a ServiceTitan company) is used by 1,700+ pest-control, lawn-care, and pool-care companies to manage customers, recurring service subscriptions, appointments, routes, and invoices. This server wraps their public API and exposes it through the Model Context Protocol.
 
 ## What you can do with it
 
 ```
-You:   "Find every record updated this week and group them by status."
-Claude: *calls the appropriate MCP tools, summarises the result*
+You:   "Find every customer with an unpaid balance older than 30 days."
+Claude: *calls search_customers with balance_min + balance_age_days filters*
 
-You:   "Create a new record with these fields..."
-Claude: *calls the create tool, confirms the result*
+You:   "Cancel tomorrow's appointment for customer 12345 — they just called."
+Claude: *calls cancel_appointment with a reason string*
+
+You:   "Add a note to ticket 67890 that says 'follow up next week'."
+Claude: *calls create_note with entity='ticket', entity_id=67890*
 ```
+
+## Tools exposed
+
+| Tool | Purpose |
+| --- | --- |
+| `health_check` | Verify credentials work |
+| `search_customers` | Filter by name, phone, email, balance, balance age, office |
+| `get_customer` | Fetch one customer record |
+| `create_customer` | Create a new customer record |
+| `update_customer` | Update arbitrary customer fields |
+| `search_appointments` | Filter by customer, date range, status |
+| `cancel_appointment` | Cancel with reason |
+| `search_subscriptions` | Recurring pest-control / lawn-care contracts |
+| `search_routes` | Service routes by date / office |
+| `search_tickets` | Invoices (FieldRoutes calls them "tickets") |
+| `create_note` | Attach a note to any entity (customer/ticket/appointment) |
+
+11 tools covering the most-used FieldRoutes workflows.
 
 ## Install
 
 ```bash
-pip install -e .
+pip install fieldroutes_mcp
 ```
 
 ## Configure
 
+Generate an API key pair at https://app.fieldroutes.com (Settings -> API). Both fields are required on every request.
+
 ```bash
-export FIELDROUTES_MCP_USERNAME="..."
-export FIELDROUTES_MCP_PASSWORD="..."
+export FIELDROUTES_MCP_AUTHENTICATION_KEY="your-key-here"
+export FIELDROUTES_MCP_AUTHENTICATION_TOKEN="your-token-here"
 ```
-
-### Who uses this?
-
-1. **API Partners** building tools on top of FieldRoutes MCP.
-2. **Power users / agencies** doing their own custom integrations.
-
-If you don't have credentials yet, contact FieldRoutes MCP support to get set up.
 
 ## Use with Claude Desktop
 
@@ -42,43 +60,36 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
     "fieldroutes_mcp": {
       "command": "fieldroutes_mcp",
       "env": {
-        "FIELDROUTES_MCP_USERNAME": "your-username",
-        "FIELDROUTES_MCP_PASSWORD": "your-password"
+        "FIELDROUTES_MCP_AUTHENTICATION_KEY": "...",
+        "FIELDROUTES_MCP_AUTHENTICATION_TOKEN": "..."
       }
     }
   }
 }
 ```
 
-## Use with Claude Code
+## How it works
 
-```bash
-claude mcp add fieldroutes_mcp -- fieldroutes_mcp \
-  --env FIELDROUTES_MCP_USERNAME=your-user --env FIELDROUTES_MCP_PASSWORD=your-pass
-```
+FieldRoutes' public API is a single endpoint that takes POST requests in the shape `/{entity}/{action}` with a JSON body containing the operation parameters plus authentication fields. Every response uses a `{success, result, errorMessage}` envelope.
 
-## Tools
+This server wraps that pattern in:
 
-| Tool | Type | What it does |
-| --- | --- | --- |
-| `health_check` | Diagnostic | Verifies credentials by hitting a known endpoint |
-
-(TODO: list your actual tools here once defined)
+- A typed exception hierarchy (`FieldRoutesAuthError`, `FieldRoutesNotFoundError`, `FieldRoutesRateLimitError`, `FieldRoutesConnectionError`, `FieldRoutesAPIError`).
+- Exponential-backoff retry on 429/5xx.
+- One-JSONL-line-per-call audit logging to stderr or a file via `FIELDROUTES_MCP_AUDIT_LOG`.
 
 ## Development
 
 ```bash
+git clone https://github.com/sanjibani/fieldroutes_mcp.git
+cd fieldroutes_mcp
+python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 pytest
-fieldroutes_mcp
+ruff check src tests
+mypy src tests
 ```
 
 ## License
 
-MIT.
-
-## See also
-
-- [Model Context Protocol spec](https://modelcontextprotocol.io)
-- [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
-- [awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers)
+MIT — see [LICENSE](LICENSE).
